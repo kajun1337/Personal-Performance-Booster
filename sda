@@ -1,0 +1,391 @@
+
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+umask 077
+set +x
+
+# ==========================================================
+# CyberStrike Auto Installer + OpenCode Go Launcher
+# Model: DeepSeek V4.1 Flash
+# Platform: Parrot OS / Debian-based Linux
+# ==========================================================
+
+PACKAGE="@cyberstrike-io/cyberstrike@latest"
+MODEL_ID="deepseek-v4.1-flash"
+PROVIDER_ID="opencode-go"
+MODEL_REF="${PROVIDER_ID}/${MODEL_ID}"
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/cyberstrike"
+CONFIG_FILE="${CONFIG_DIR}/cyberstrike.json"
+
+GO_API="https://opencode.ai/inference/go/v1/usage"
+GO_BASE="https://opencode.ai/inference/go/openai/v1"
+
+trap 'rc=$?; echo; echo "[ERROR] Script stopped at line ${LINENO} (exit ${rc})."; echo "[INFO] Fix the reported issue and run ./cyberstrike-setup.sh again."; exit "$rc"' ERR
+
+say()  { printf "\n[INFO] %s\n" "$*"; }
+ok()   { printf "[ OK ] %s\n" "$*"; }
+warn() { printf "[WARN] %s\n" "$*" >&2; }
+die()  { printf "\n[ERROR] %s\n" "$*" >&2; exit 1; }
+
+as_root() {
+    if [[ "$EUID" -eq 0 ]]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    else
+        die "Root privileges are needed to install system dependencies. Install sudo or run from an administrator shell."
+    fi
+}
+
+cleanup() {
+    unset OPENCODE_API_KEY 2>/dev/null || true
+}
+trap cleanup EXIT
+
+echo "=================================================="
+echo "       CYBERSTRIKE SETUP AND REPAIR"
+echo "       OpenCode Go / DeepSeek V4.1 Flash"
+echo "=================================================="
+
+if [[ "$EUID" -eq 0 ]]; then
+    warn "Running as root. Configuration will be stored under $HOME."
+    warn "For normal use, prefer running from your regular Parrot account."
+fi
+
+# ----------------------------------------------------------
+# STEP 1: Check and install prerequisites
+# ----------------------------------------------------------
+
+say "STEP 1/6 - Checking prerequisites"
+
+MISSING=()
+
+command -v node >/dev/null 2>&1 || MISSING+=(nodejs)
+command -v npm >/dev/null 2>&1 || MISSING+=(npm)
+command -v python3 >/dev/null 2>&1 || MISSING+=(python3)
+
+if (( ${#MISSING[@]} > 0 )); then
+    say "Installing missing system packages: ${MISSING[*]}"
+
+    command -v apt-get >/dev/null 2>&1 ||
+        die "This automatic dependency installer requires apt-get."
+
+    as_root apt-get update
+    as_root apt-get install -y nodejs npm python3 ca-certificates
+fi
+
+command -v node >/dev/null || die "Node.js is still unavailable."
+command -v npm >/dev/null || die "npm is still unavailable."
+command -v python3 >/dev/null || die "Python 3 is still unavailable."
+
+NODE_VERSION="$(node -p 'process.versions.node')"
+NODE_MAJOR="${NODE_VERSION%%.*}"
+
+if (( NODE_MAJOR < 18 )); then
+    die "Node.js ${NODE_VERSION} is too old. CyberStrike requires Node.js 18 or newer; Node.js 20+ is recommended."
+fi
+
+ok "Node.js: ${NODE_VERSION}"
+ok "npm: $(npm --version)"
+ok "Python: $(python3 --version)"
+
+# Make the global npm executable directory available.
+NPM_PREFIX="$(npm prefix -g)"
+export PATH="${NPM_PREFIX}/bin:/usr/local/bin:/usr/bin:/bin:${PATH}"
+hash -r
+
+# ----------------------------------------------------------
+# STEP 2: Install or repair CyberStrike
+# ----------------------------------------------------------
+
+say "STEP 2/6 - Checking CyberStrike installation"
+
+install_cyberstrike() {
+    local attempt
+
+    for attempt in 1 2 3; do
+        say "Installation attempt ${attempt}/3"
+
+        if npm install -g "$PACKAGE"; then
+            hash -r
+        else
+            warn "npm installation failed."
+
+            if [[ "$EUID" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+                warn "Retrying global installation with sudo."
+                sudo npm install -g "$PACKAGE" || true
+                hash -r
+            fi
+        fi
+
+        NPM_PREFIX="$(npm prefix -g)"
+        export PATH="${NPM_PREFIX}/bin:/usr/local/bin:/usr/bin:/bin:${PATH}"
+        hash -r
+
+        if command -v cyberstrike >/dev/null 2>&1 &&
+           cyberstrike --version >/dev/null 2>&1; then
+            ok "CyberStrike installation verified."
+            cyberstrike --version
+            return 0
+        fi
+
+        warn "CyberStrike verification failed."
+
+        npm cache verify >/dev/null 2>&1 || true
+        sleep 2
+    done
+
+    return 1
+}
+
+if command -v cyberstrike >/dev/null 2>&1 &&
+   cyberstrike --version >/dev/null 2>&1; then
+
+    ok "CyberStrike is already installed."
+    cyberstrike --version
+
+    read -r -p "Update/reinstall the latest version? [y/N]: " UPDATE_ANSWER
+
+    if [[ "$UPDATE_ANSWER" =~ ^[Yy]$ ]]; then
+        install_cyberstrike ||
+            die "CyberStrike could not be installed after three attempts."
+    fi
+else
+    warn "CyberStrike is missing or its installation is broken."
+    install_cyberstrike ||
+        die "CyberStrike installation failed after three attempts."
+fi
+
+# ----------------------------------------------------------
+# STEP 3: Request and validate OpenCode Go API key
+# ----------------------------------------------------------
+
+say "STEP 3/6 - OpenCode Go authentication"
+
+echo
+echo "Use a NEW personal API key from your OpenCode Go workspace."
+echo "The key will not be written into the CyberStrike config."
+echo
+
+AUTH_OK=0
+
+for attempt in 1 2 3; do
+    read -r -s -p "OpenCode Go API key (attempt ${attempt}/3): " OPENCODE_API_KEY </dev/tty
+    printf "\n"
+
+    [[ -n "$OPENCODE_API_KEY" ]] || {
+        warn "Empty key."
+        continue
+    }
+
+    export OPENCODE_API_KEY
+
+    if python3 - <<'PY'
+import os
+import sys
+import urllib.request
+import urllib.error
+
+key = os.environ.get("OPENCODE_API_KEY", "")
+
+request = urllib.request.Request(
+    "https://opencode.ai/inference/go/v1/usage",
+    headers={
+        "Authorization": f"Bearer {key}",
+        "User-Agent": "CyberStrike/1.0"
+    },
+    method="GET"
+)
+
+try:
+    with urllib.request.urlopen(request, timeout=25) as response:
+        if response.status == 200:
+            print("[ OK ] OpenCode Go key and subscription verified.")
+            sys.exit(0)
+
+except urllib.error.HTTPError as error:
+    if error.code == 401:
+        print("[ERROR] API key rejected (HTTP 401). Check the key.")
+        sys.exit(2)
+
+    if error.code == 403:
+        print("[ERROR] Go access denied (HTTP 403).")
+        print("Check that this key belongs to your active Go workspace.")
+        sys.exit(3)
+
+    print(f"[ERROR] OpenCode returned HTTP {error.code}.")
+    print(error.read(1000).decode("utf-8", "replace"))
+    sys.exit(4)
+
+except Exception as error:
+    print(f"[ERROR] Could not contact OpenCode: {error}")
+    sys.exit(4)
+
+sys.exit(4)
+PY
+    then
+        AUTH_OK=1
+        break
+    else
+        AUTH_RC=$?
+
+        unset OPENCODE_API_KEY
+
+        if [[ "$AUTH_RC" -eq 2 ]]; then
+            warn "Enter the correct API key."
+            continue
+        elif [[ "$AUTH_RC" -eq 3 ]]; then
+            die "Your key does not have Go entitlement. Check your workspace subscription."
+        else
+            die "OpenCode authentication could not be verified. Check connectivity and retry the script."
+        fi
+    fi
+done
+
+[[ "$AUTH_OK" -eq 1 ]] ||
+    die "Authentication failed after three attempts."
+
+# ----------------------------------------------------------
+# STEP 4: Back up and write configuration
+# ----------------------------------------------------------
+
+say "STEP 4/6 - Creating CyberStrike configuration"
+
+mkdir -p "$CONFIG_DIR"
+chmod 700 "$CONFIG_DIR"
+
+if [[ -f "$CONFIG_FILE" ]]; then
+    BACKUP="${CONFIG_FILE}.backup.$(date +%Y%m%d-%H%M%S)"
+    cp -p "$CONFIG_FILE" "$BACKUP"
+    ok "Previous configuration backed up: $BACKUP"
+fi
+
+export CS_CONFIG_FILE="$CONFIG_FILE"
+export CS_SESSION_ID="ses_cyberstrike_parrot_$(date -u +%Y%m%dT%H%M%SZ)_$$"
+
+python3 <<'PY'
+import json
+import os
+import tempfile
+from pathlib import Path
+
+path = Path(os.environ["CS_CONFIG_FILE"])
+
+if path.exists():
+    try:
+        config = json.loads(path.read_text())
+        if not isinstance(config, dict):
+            raise ValueError("Configuration root is not an object")
+    except Exception as exc:
+        print(f"[WARN] Previous JSON could not be read: {exc}")
+        print("[WARN] Creating a clean configuration.")
+        config = {}
+else:
+    config = {}
+
+providers = config.setdefault("provider", {})
+
+if not isinstance(providers, dict):
+    raise SystemExit("[ERROR] The provider section must be a JSON object.")
+
+provider_id = "opencode-go"
+model_id = "deepseek-v4.1-flash"
+model_ref = f"{provider_id}/{model_id}"
+
+providers[provider_id] = {
+    "name": "OpenCode Go",
+    "api": "https://opencode.ai/inference/go/openai/v1",
+    "npm": "@ai-sdk/openai-compatible",
+    "env": ["OPENCODE_API_KEY"],
+    "options": {
+        "apiKey": "{env:OPENCODE_API_KEY}",
+        "headers": {
+            "x-opencode-session": os.environ["CS_SESSION_ID"],
+            "User-Agent": "CyberStrike/1.0"
+        }
+    },
+    "models": {
+        model_id: {
+            "name": "DeepSeek V4.1 Flash",
+            "id": model_id
+        }
+    }
+}
+
+config["$schema"] = "https://cyberstrike.io/config.json"
+config["model"] = model_ref
+
+path.parent.mkdir(parents=True, exist_ok=True)
+
+fd, temp_name = tempfile.mkstemp(
+    prefix=".cyberstrike-",
+    suffix=".tmp",
+    dir=str(path.parent)
+)
+
+try:
+    with os.fdopen(fd, "w") as file:
+        json.dump(config, file, indent=2)
+        file.write("\n")
+
+    os.chmod(temp_name, 0o600)
+    os.replace(temp_name, path)
+except Exception:
+    try:
+        os.unlink(temp_name)
+    except FileNotFoundError:
+        pass
+    raise
+
+print("[ OK ] Provider configured.")
+print("[ OK ] Model:", model_ref)
+print("[ OK ] Go session header configured.")
+print("[ OK ] API key is referenced through the environment.")
+PY
+
+chmod 600 "$CONFIG_FILE"
+
+# ----------------------------------------------------------
+# STEP 5: Validate configuration and environment
+# ----------------------------------------------------------
+
+say "STEP 5/6 - Validating configuration"
+
+python3 -m json.tool "$CONFIG_FILE" >/dev/null ||
+    die "CyberStrike configuration is invalid JSON."
+
+export CYBERSTRIKE_CONFIG="$CONFIG_FILE"
+export CYBERSTRIKE_DISABLE_PROJECT_CONFIG=1
+export CYBERSTRIKE_PROVIDER="$PROVIDER_ID"
+export CYBERSTRIKE_MODEL="$MODEL_ID"
+
+ok "Configuration is valid."
+ok "Configuration path: $CONFIG_FILE"
+ok "Go API entitlement verified."
+ok "Model selected: $MODEL_REF"
+
+echo
+warn "DeepSeek V4.1 Flash requires Global region access in OpenCode Console privacy settings."
+warn "Check Settings > Privacy > Regions > Global before using this model."
+
+# ----------------------------------------------------------
+# STEP 6: Launch
+# ----------------------------------------------------------
+
+say "STEP 6/6 - Starting CyberStrike"
+
+echo
+echo "=================================================="
+echo " Provider : OpenCode Go"
+echo " Model    : DeepSeek V4.1 Flash"
+echo " Config   : $CONFIG_FILE"
+echo "=================================================="
+echo
+
+cyberstrike --model "$MODEL_REF"
+
+# Reached only after CyberStrike exits.
+echo
+ok "CyberStrike has closed."
